@@ -1,7 +1,7 @@
-# syntax = docker/dockerfile:1.28
+# syntax = docker/dockerfile:1.29
 ########################################
 
-FROM dhi.io/golang:1.27.3-debian13-dev AS develop
+FROM dhi.io/golang:1.27.4-debian13-dev AS develop
 
 WORKDIR /src
 COPY ["go.mod", "go.sum", "/src/"]

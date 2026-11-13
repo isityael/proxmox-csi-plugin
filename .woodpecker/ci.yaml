@@ -11,7 +11,7 @@ when:
 # ~5.5 min run. Tests and builds wait for the read-only module consistency gate.
 steps:
   - name: go-mod-check
-    image: dhi.io/golang:1.27.3-debian13-dev
+    image: dhi.io/golang:1.27.4-debian13-dev
     depends_on: []
     commands:
       - go mod tidy -diff
@@ -23,7 +23,7 @@ steps:
       - chart-version-guard check --ci woodpecker --repo .
 
   - name: test
-    image: dhi.io/golang:1.27.3-debian13-dev
+    image: dhi.io/golang:1.27.4-debian13-dev
     depends_on: [go-mod-check]
     volumes:
       - woodpecker-pipeline-cache:/woodpecker/cache
@@ -45,7 +45,7 @@ steps:
       - go test -timeout=5m -tags=unit ./...
 
   - name: build
-    image: dhi.io/golang:1.27.3-debian13-dev
+    image: dhi.io/golang:1.27.4-debian13-dev
     depends_on: [go-mod-check]
     volumes:
       - woodpecker-pipeline-cache:/woodpecker/cache
