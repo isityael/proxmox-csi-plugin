@@ -77,7 +77,7 @@ steps:
 
   - name: scan-candidates
     depends_on: [build-controller-candidate, build-node-candidate]
-    image: aquasec/trivy:0.76.2
+    image: aquasec/trivy:0.77.0
     environment:
       TRIVY_USERNAME: {from_secret: forgejo_public_package_username}
       TRIVY_PASSWORD: {from_secret: forgejo_public_package_token}
@@ -87,7 +87,7 @@ steps:
 
   - name: sign-candidates
     depends_on: [scan-candidates]
-    image: dhi.io/cosign:3.1.4-alpine3.24-dev
+    image: dhi.io/cosign:3.1.6-alpine3.24-dev
     environment:
       COSIGN_EXPERIMENTAL: "1"
       COSIGN_KEY: {from_secret: cosign_key}

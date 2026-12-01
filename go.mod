@@ -6,11 +6,11 @@ go 1.27.2
 // replace github.com/sergelogvinov/go-proxmox-pool => ../go-proxmox-pool
 
 require (
-	github.com/container-storage-interface/spec v1.13.0
+	github.com/container-storage-interface/spec v1.14.0
 	github.com/digitalocean/go-smbios v0.0.0-20180907143718-390a4f403a8e
 	github.com/kubernetes-csi/csi-lib-utils v0.25.0
 	github.com/sergelogvinov/go-proxmox-pool v0.3.0
-	github.com/sergelogvinov/go-proxmox-rest v0.2.1
+	github.com/sergelogvinov/go-proxmox-rest v0.3.0
 	github.com/siderolabs/go-blockdevice/v2 v2.0.37
 	github.com/sirupsen/logrus v1.10.2
 	github.com/spf13/cobra v1.10.2
@@ -18,14 +18,14 @@ require (
 	go.yaml.in/yaml/v3 v3.0.5
 	google.golang.org/grpc v1.85.0
 	google.golang.org/protobuf v1.36.12
-	k8s.io/api v0.37.2
-	k8s.io/apimachinery v0.37.2
-	k8s.io/client-go v0.37.2
+	k8s.io/api v0.37.3
+	k8s.io/apimachinery v0.37.3
+	k8s.io/client-go v0.37.3
 	k8s.io/cloud-provider-openstack v1.37.1
-	k8s.io/component-base v0.37.2
-	k8s.io/component-helpers v0.37.2
+	k8s.io/component-base v0.37.3
+	k8s.io/component-helpers v0.37.3
 	k8s.io/klog/v2 v2.140.0
-	k8s.io/mount-utils v0.37.2
+	k8s.io/mount-utils v0.37.3
 	k8s.io/utils v0.0.0-20261023123148-ca04ba58ecab
 )
 
@@ -86,7 +86,7 @@ require (
 	gopkg.in/evanphx/json-patch.v4 v4.13.0 // indirect
 	gopkg.in/inf.v0 v0.9.1 // indirect
 	k8s.io/kube-openapi v0.0.0-20260821135717-be32def86098 // indirect
-	k8s.io/streaming v0.37.2 // indirect
+	k8s.io/streaming v0.37.3 // indirect
 	resty.dev/v3 v3.0.0-rc.4.0.20261019064827-78dfc5c1dff9 // indirect
 	sigs.k8s.io/json v0.0.0-20260909141634-11ed52e25bc5 // indirect
 	sigs.k8s.io/randfill v1.0.0 // indirect
