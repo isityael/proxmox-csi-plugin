@@ -1,7 +1,7 @@
 # syntax = docker/dockerfile:1.29
 ########################################
 
-FROM dhi.io/golang:1.27.4-debian13-dev AS develop
+FROM dhi.io/golang:1.27.5-debian13-dev AS develop
 
 WORKDIR /src
 COPY ["go.mod", "go.sum", "/src/"]
@@ -9,7 +9,7 @@ RUN go mod download && go mod verify
 
 ########################################
 
-FROM --platform=${BUILDPLATFORM} dhi.io/golang:1.27.4-alpine3.23-dev AS builder
+FROM --platform=${BUILDPLATFORM} dhi.io/golang:1.27.5-alpine3.23-dev AS builder
 RUN apk update && apk add --no-cache make git
 ENV GO111MODULE=on
 WORKDIR /src
