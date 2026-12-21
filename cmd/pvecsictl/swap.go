@@ -20,14 +20,14 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 
 	cobra "github.com/spf13/cobra"
 
 	tools "github.com/sergelogvinov/proxmox-csi-plugin/pkg/tools/kubernetes"
+	"github.com/sergelogvinov/proxmox-csi-plugin/pkg/tools/kubernetes/rebind"
 
 	rbacv1 "k8s.io/api/authorization/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	corev1 "k8s.io/api/core/v1"
 	clientkubernetes "k8s.io/client-go/kubernetes"
 )
 
@@ -60,7 +60,17 @@ func setSwapCmdFlags(cmd *cobra.Command) {
 
 	flags.StringP("namespace", "n", "", "namespace of the PersistentVolumeClaims")
 
-	flags.BoolP("force", "f", false, "force migration even if the PersistentVolumeClaims is in use")
+	flags.BoolP("force", "f", false, "force swap even if the PersistentVolumeClaims is in use")
+	flags.Int("timeout", rebindTimeout, "timeout in seconds")
+}
+
+// swapClaim is one of the two claims of a Swap.
+type swapClaim struct {
+	name  string
+	pvc   *corev1.PersistentVolumeClaim
+	pv    *corev1.PersistentVolume
+	pods  []string
+	nodes []string
 }
 
 // nolint: cyclop, gocyclo
@@ -68,143 +78,104 @@ func (c *swapCmd) runSwap(cmd *cobra.Command, args []string) error {
 	flags := cmd.Flags()
 	force, _ := flags.GetBool("force") //nolint: errcheck
 
-	var err error
+	seconds, _ := flags.GetInt("timeout") //nolint: errcheck
 
-	ctx := context.Background()
-
-	srcPVC, srcPV, err := tools.PVCResources(ctx, c.kclient, c.namespace, args[0])
+	timeout, err := commandTimeout(seconds, rebindTimeout)
 	if err != nil {
-		return fmt.Errorf("failed to get resources: %v", err)
+		return err
 	}
 
-	srcPods, srcVMName, err := tools.PVCPodUsage(ctx, c.kclient, c.namespace, args[0])
-	if err != nil {
-		return fmt.Errorf("failed to find pods using pvc: %v", err)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	claims := make([]swapClaim, 0, 2)
+	statefulSets := map[string][]string{}
+
+	for _, name := range args[:2] {
+		cl := swapClaim{name: name}
+
+		var err error
+
+		cl.pvc, cl.pv, err = tools.PVCResources(ctx, c.kclient, c.namespace, name)
+		if err != nil {
+			return fmt.Errorf("failed to get resources: %v", err)
+		}
+
+		// Fail fast, before anything is changed. The authoritative check is vacate.
+		usedBy, err := tools.PVCPods(ctx, c.kclient, c.namespace, name)
+		if err != nil {
+			return fmt.Errorf("failed to find pods using pvc: %v", err)
+		}
+
+		var owners map[string][]string
+
+		cl.pods, cl.nodes, owners = podUsage(name, usedBy)
+
+		if len(cl.pods) > 0 && !force {
+			return fmt.Errorf("persistentvolumeclaims is using by pods: %s on the node %s, cannot swap pvc", strings.Join(cl.pods, ","), strings.Join(cl.nodes, ","))
+		}
+
+		mergeOwners(statefulSets, owners)
+
+		claims = append(claims, cl)
 	}
 
-	dstPVC, dstPV, err := tools.PVCResources(ctx, c.kclient, c.namespace, args[1])
-	if err != nil {
-		return fmt.Errorf("failed to get resources: %v", err)
+	src, dst := claims[0], claims[1]
+	names := []string{src.name, dst.name}
+
+	targets := []rebind.Target{
+		{Claim: src.name, NewName: dst.name},
+		{Claim: dst.name, NewName: src.name},
 	}
 
-	dstPods, dstVMName, err := tools.PVCPodUsage(ctx, c.kclient, c.namespace, args[1])
+	logger.Infof("holding persistentvolumeclaims %s,%s", src.name, dst.name)
+
+	held, err := rebind.Hold(ctx, c.kclient, c.namespace, src.name, dst.name)
 	if err != nil {
-		return fmt.Errorf("failed to find pods using pvc: %v", err)
+		return holdError(err, names, []string{src.pv.Name, dst.pv.Name})
 	}
 
-	cordonedNodes := []string{}
-	unsafeToUncordon := false
+	done := false
 
 	defer func() {
-		if len(cordonedNodes) == 0 {
+		if done {
 			return
 		}
 
-		if unsafeToUncordon {
-			logger.Errorf("swap failed after storage changes started, leaving nodes cordoned for manual recovery: %s", strings.Join(cordonedNodes, ","))
-
-			return
-		}
-
-		logger.Infof("uncordoning nodes: %s", strings.Join(cordonedNodes, ","))
-
-		if err := tools.UncondonNodes(ctx, c.kclient, cordonedNodes); err != nil {
-			logger.Errorf("failed to uncordon nodes: %v", err)
+		// The claims no pod still uses are back as they were: restart the pods deleted for them.
+		if abortAndReport(ctx, c.namespace, held, []heldClaimRef{
+			{Name: src.name, UID: src.pvc.UID, Volume: src.pv.Name, NewName: dst.name},
+			{Name: dst.name, UID: dst.pvc.UID, Volume: dst.pv.Name, NewName: src.name},
+		}, "swap") {
+			triggerStatefulSets(ctx, c.kclient, c.namespace, statefulSets)
 		}
 	}()
 
-	if len(srcPods) > 0 || len(dstPods) > 0 {
-		if force {
-			var csiNodes []string
-
-			if srcPV.Spec.CSI == nil || dstPV.Spec.CSI == nil {
-				return fmt.Errorf("only CSI PersistentVolumes can be swapped in force mode")
-			}
-
-			if len(srcPods) > 0 {
-				logger.Infof("persistentvolumeclaims is using by pods: %s on node %s, trying to force swap\n", strings.Join(srcPods, ","), srcVMName)
-
-				csiNodes, err = cordoneNodeWithPVs(ctx, c.kclient, srcPV)
-				cordonedNodes = append(cordonedNodes, csiNodes...)
-
-				if err != nil {
-					return fmt.Errorf("failed to cordon nodes: %v", err)
-				}
-			}
-
-			if len(dstPods) > 0 {
-				logger.Infof("persistentvolumeclaims is using by pods: %s on node %s, trying to force swap\n", strings.Join(dstPods, ","), dstVMName)
-
-				csiNodes, err = cordoneNodeWithPVs(ctx, c.kclient, dstPV)
-				cordonedNodes = append(cordonedNodes, csiNodes...)
-
-				if err != nil {
-					return fmt.Errorf("failed to cordon nodes: %v", err)
-				}
-			}
-
-			logger.Infof("cordoned nodes: %s", strings.Join(cordonedNodes, ","))
-
-			pods := srcPods
-			pods = append(pods, dstPods...)
-
-			logger.Infof("terminated pods: %s", strings.Join(pods, ","))
-
-			for _, pod := range pods {
-				if err = c.kclient.CoreV1().Pods(c.namespace).Delete(ctx, pod, metav1.DeleteOptions{}); err != nil {
-					return fmt.Errorf("failed to delete pod: %v", err)
-				}
-			}
-
-			waitPods := func(pod string) error {
-				for {
-					p, _, e := tools.PVCPodUsage(ctx, c.kclient, c.namespace, pod)
-					if e != nil {
-						return fmt.Errorf("failed to find pods using pvc: %v", e)
-					}
-
-					if len(p) == 0 {
-						break
-					}
-
-					logger.Infof("waiting pods: %s", strings.Join(p, " "))
-
-					time.Sleep(2 * time.Second)
-				}
-
-				return nil
-			}
-
-			if err := waitPods(args[0]); err != nil {
-				return err
-			}
-
-			if err := waitPods(args[1]); err != nil {
-				return err
-			}
-
-			time.Sleep(5 * time.Second)
-		} else {
-			if len(srcPods) > 0 {
-				return fmt.Errorf("persistentvolumeclaims is using by pods: %s on the node %s, cannot swap pvc", strings.Join(srcPods, ","), srcVMName)
-			}
-
-			if len(dstPods) > 0 {
-				return fmt.Errorf("persistentvolumeclaims is using by pods: %s on the node %s, cannot swap pvc", strings.Join(dstPods, ","), dstVMName)
-			}
+	for _, cl := range claims {
+		if len(cl.pods) > 0 {
+			logger.Infof("persistentvolumeclaims %s is using by pods: %s on node %s, trying to force swap", cl.name, strings.Join(cl.pods, ","), strings.Join(cl.nodes, ","))
 		}
 	}
 
-	unsafeToUncordon = true
+	seen, err := vacate(ctx, c.kclient, c.namespace, []*corev1.PersistentVolumeClaim{src.pvc, dst.pvc}, force)
 
-	err = swapPVC(ctx, c.kclient, c.namespace, srcPVC, srcPV, dstPVC, dstPV)
+	// Merged before the error check: pods may have been deleted already.
+	mergeOwners(statefulSets, seen.StatefulSets)
+
 	if err != nil {
+		return err
+	}
+
+	if err = held.Commit(ctx, targets...); err != nil {
 		return fmt.Errorf("failed to swap persistentvolumeclaims: %v", err)
 	}
 
-	unsafeToUncordon = false
+	done = true
 
-	logger.Infof("persistentvolumeclaims %s,%s has been swapped", args[0], args[1])
+	logger.Infof("persistentvolumeclaims %s,%s has been swapped", src.name, dst.name)
+
+	// Both names exist again, so the StatefulSets backing off on them can start their pods.
+	triggerStatefulSets(ctx, c.kclient, c.namespace, statefulSets)
 
 	return nil
 }
@@ -228,12 +199,14 @@ func (c *swapCmd) swapValidate(cmd *cobra.Command, _ []string) error {
 	c.namespace = namespace
 
 	accessCheck := []rbacv1.ResourceAttributes{
-		{Group: "", Namespace: "", Resource: "persistentvolumeclaims", Verb: "create"},
-		{Group: "", Namespace: "", Resource: "persistentvolumeclaims", Verb: "delete"},
+		{Group: "", Namespace: c.namespace, Resource: "persistentvolumeclaims", Verb: "create"},
+		{Group: "", Namespace: c.namespace, Resource: "persistentvolumeclaims", Verb: "delete"},
+		{Group: "", Namespace: c.namespace, Resource: "persistentvolumeclaims", Verb: "update"},
 		{Group: "", Namespace: "", Resource: "persistentvolumes", Verb: "create"},
 		{Group: "", Namespace: "", Resource: "persistentvolumes", Verb: "delete"},
-		{Group: "", Namespace: "", Resource: "pods", Verb: "delete"},
-		{Group: "", Namespace: "", Resource: "nodes", Verb: "patch"},
+		{Group: "", Namespace: "", Resource: "persistentvolumes", Verb: "patch"},
+		{Group: "", Namespace: c.namespace, Resource: "pods", Verb: "delete"},
+		{Group: "apps", Namespace: c.namespace, Resource: "statefulsets", Verb: "patch"},
 	}
 
 	return checkPermissions(context.TODO(), c.kclient, accessCheck)
