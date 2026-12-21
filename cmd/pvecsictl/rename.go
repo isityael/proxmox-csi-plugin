@@ -20,13 +20,14 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 
 	cobra "github.com/spf13/cobra"
 
 	tools "github.com/sergelogvinov/proxmox-csi-plugin/pkg/tools/kubernetes"
+	"github.com/sergelogvinov/proxmox-csi-plugin/pkg/tools/kubernetes/rebind"
 
 	rbacv1 "k8s.io/api/authorization/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -62,7 +63,8 @@ func setrenameCmdFlags(cmd *cobra.Command) {
 
 	flags.StringP("namespace", "n", "", "namespace of the PersistentVolumeClaims")
 
-	flags.BoolP("force", "f", false, "force migration even if the PersistentVolumeClaims is in use")
+	flags.BoolP("force", "f", false, "force rename even if the PersistentVolumeClaims is in use")
+	flags.Int("timeout", rebindTimeout, "timeout in seconds")
 }
 
 // nolint: cyclop, gocyclo
@@ -70,108 +72,92 @@ func (c *renameCmd) runRename(cmd *cobra.Command, args []string) error {
 	flags := cmd.Flags()
 	force, _ := flags.GetBool("force") //nolint: errcheck
 
-	var err error
+	seconds, _ := flags.GetInt("timeout") //nolint: errcheck
 
-	ctx := context.Background()
+	timeout, err := commandTimeout(seconds, rebindTimeout)
+	if err != nil {
+		return err
+	}
 
-	if args[0] == args[1] {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	oldName, newName := args[0], args[1]
+
+	if oldName == newName {
 		return fmt.Errorf("source and destination persistentvolumeclaims names must be different")
 	}
 
-	if errs := validation.IsDNS1123Subdomain(args[1]); len(errs) > 0 {
-		return fmt.Errorf("invalid destination persistentvolumeclaims name %q: %s", args[1], strings.Join(errs, ", "))
+	if errs := validation.IsDNS1123Subdomain(newName); len(errs) > 0 {
+		return fmt.Errorf("invalid destination persistentvolumeclaims name %q: %s", newName, strings.Join(errs, ", "))
 	}
 
-	if _, err := c.kclient.CoreV1().PersistentVolumeClaims(c.namespace).Get(ctx, args[1], metav1.GetOptions{}); err == nil {
-		return fmt.Errorf("destination persistentvolumeclaims %s already exists", args[1])
+	if _, err := c.kclient.CoreV1().PersistentVolumeClaims(c.namespace).Get(ctx, newName, metav1.GetOptions{}); err == nil {
+		return fmt.Errorf("destination persistentvolumeclaims %s already exists", newName)
 	} else if !apierrors.IsNotFound(err) {
-		return fmt.Errorf("failed to check destination persistentvolumeclaims %s: %v", args[1], err)
+		return fmt.Errorf("failed to check destination persistentvolumeclaims %s: %v", newName, err)
 	}
 
-	srcPVC, srcPV, err := tools.PVCResources(ctx, c.kclient, c.namespace, args[0])
+	srcPVC, srcPV, err := tools.PVCResources(ctx, c.kclient, c.namespace, oldName)
 	if err != nil {
 		return fmt.Errorf("failed to get resources: %v", err)
 	}
 
-	pods, vmName, err := tools.PVCPodUsage(ctx, c.kclient, c.namespace, args[0])
+	// Fail fast, before anything is changed. The authoritative check is vacate.
+	usedBy, err := tools.PVCPods(ctx, c.kclient, c.namespace, oldName)
 	if err != nil {
 		return fmt.Errorf("failed to find pods using pvc: %v", err)
 	}
 
-	cordonedNodes := []string{}
-	unsafeToUncordon := false
+	pods, nodes, statefulSets := podUsage(oldName, usedBy)
+
+	if len(pods) > 0 && !force {
+		return fmt.Errorf("persistentvolumeclaims is using by pods: %s on node %s, cannot rename it", strings.Join(pods, ","), strings.Join(nodes, ","))
+	}
+
+	target := rebind.Target{Claim: oldName, NewName: newName}
+
+	logger.Infof("holding persistentvolumeclaims %s", oldName)
+
+	held, err := rebind.Hold(ctx, c.kclient, c.namespace, oldName)
+	if err != nil {
+		return holdError(err, []string{oldName}, []string{srcPV.Name})
+	}
+
+	done := false
 
 	defer func() {
-		if len(cordonedNodes) == 0 {
+		if done {
 			return
 		}
 
-		if unsafeToUncordon {
-			logger.Errorf("rename failed after storage changes started, leaving nodes cordoned for manual recovery: %s", strings.Join(cordonedNodes, ","))
-
-			return
-		}
-
-		logger.Infof("uncordoning nodes: %s", strings.Join(cordonedNodes, ","))
-
-		if err := tools.UncondonNodes(ctx, c.kclient, cordonedNodes); err != nil {
-			logger.Errorf("failed to uncordon nodes: %v", err)
+		// The claim is back under its name, unless a pod still uses it: restart the pods deleted for it.
+		if abortAndReport(ctx, c.namespace, held, []heldClaimRef{{Name: oldName, UID: srcPVC.UID, Volume: srcPV.Name, NewName: newName}}, "rename") {
+			triggerStatefulSets(ctx, c.kclient, c.namespace, statefulSets)
 		}
 	}()
 
 	if len(pods) > 0 {
-		if force {
-			if srcPV.Spec.CSI == nil {
-				return fmt.Errorf("only CSI PersistentVolumes can be swapped in force mode")
-			}
-
-			logger.Infof("persistentvolumeclaims is using by pods: %s on node %s, trying to force migration\n", strings.Join(pods, ","), vmName)
-
-			cordonedNodes, err = cordoneNodeWithPVs(ctx, c.kclient, srcPV)
-			if err != nil {
-				return fmt.Errorf("failed to cordon nodes: %v", err)
-			}
-
-			logger.Infof("cordoned nodes: %s", strings.Join(cordonedNodes, ","))
-			logger.Infof("terminated pods: %s", strings.Join(pods, ","))
-
-			for _, pod := range pods {
-				if err = c.kclient.CoreV1().Pods(c.namespace).Delete(ctx, pod, metav1.DeleteOptions{}); err != nil {
-					return fmt.Errorf("failed to delete pod: %v", err)
-				}
-			}
-
-			for {
-				p, _, e := tools.PVCPodUsage(ctx, c.kclient, c.namespace, args[0])
-				if e != nil {
-					return fmt.Errorf("failed to find pods using pvc: %v", e)
-				}
-
-				if len(p) == 0 {
-					break
-				}
-
-				logger.Infof("waiting pods: %s", strings.Join(p, " "))
-
-				time.Sleep(2 * time.Second)
-			}
-
-			time.Sleep(5 * time.Second)
-		} else {
-			return fmt.Errorf("persistentvolumeclaims is using by pods: %s on node %s, cannot move volume", strings.Join(pods, ","), vmName)
-		}
+		logger.Infof("persistentvolumeclaims is using by pods: %s on node %s, trying to force rename", strings.Join(pods, ","), strings.Join(nodes, ","))
 	}
 
-	unsafeToUncordon = true
+	seen, err := vacate(ctx, c.kclient, c.namespace, []*corev1.PersistentVolumeClaim{srcPVC}, force)
 
-	err = renamePVC(ctx, c.kclient, c.namespace, srcPVC, srcPV, args[1])
+	// Merged before the error check: pods may have been deleted already.
+	mergeOwners(statefulSets, seen.StatefulSets)
+
 	if err != nil {
+		return err
+	}
+
+	if err = held.Commit(ctx, target); err != nil {
 		return fmt.Errorf("failed to rename persistentvolumeclaims: %v", err)
 	}
 
-	unsafeToUncordon = false
+	done = true
 
-	logger.Infof("persistentvolumeclaims %s has been renamed", args[0])
+	// The StatefulSets are not triggered: their pods use the old name, which is gone.
+	logger.Infof("persistentvolumeclaims %s has been renamed", oldName)
 
 	return nil
 }
@@ -195,12 +181,14 @@ func (c *renameCmd) renameValidate(cmd *cobra.Command, _ []string) error {
 	c.namespace = namespace
 
 	accessCheck := []rbacv1.ResourceAttributes{
-		{Group: "", Namespace: "", Resource: "persistentvolumeclaims", Verb: "create"},
-		{Group: "", Namespace: "", Resource: "persistentvolumeclaims", Verb: "delete"},
+		{Group: "", Namespace: c.namespace, Resource: "persistentvolumeclaims", Verb: "create"},
+		{Group: "", Namespace: c.namespace, Resource: "persistentvolumeclaims", Verb: "delete"},
+		{Group: "", Namespace: c.namespace, Resource: "persistentvolumeclaims", Verb: "update"},
 		{Group: "", Namespace: "", Resource: "persistentvolumes", Verb: "create"},
 		{Group: "", Namespace: "", Resource: "persistentvolumes", Verb: "delete"},
-		{Group: "", Namespace: "", Resource: "pods", Verb: "delete"},
-		{Group: "", Namespace: "", Resource: "nodes", Verb: "patch"},
+		{Group: "", Namespace: "", Resource: "persistentvolumes", Verb: "patch"},
+		{Group: "", Namespace: c.namespace, Resource: "pods", Verb: "delete"},
+		{Group: "apps", Namespace: c.namespace, Resource: "statefulsets", Verb: "patch"},
 	}
 
 	return checkPermissions(context.TODO(), c.kclient, accessCheck)

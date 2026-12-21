@@ -10,7 +10,7 @@ The commands and flags may change in the future.
 It works on macOS (Intel/ARM) and Linux (amd64/arm64)
 
 ```shell
-brew install sergelogvinov/tap/pvecsictl
+brew install --cask sergelogvinov/tap/pvecsictl
 ```
 
 RBAC permissions required for the tool
@@ -21,25 +21,29 @@ kind: ClusterRole
 metadata:
   name: pvecsictl
 rules:
-  # Get list of pods with PVCs
+  # Find the pods that use a PVC, delete them (migrate, rename, swap)
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get", "list", "watch", "delete"]
-  - apiGroups: ["storage.k8s.io"]
-    resources: ["csinodes"]
-    verbs: ["get", "list"]
-  # Create and delete PV/PVC
+    verbs: ["list", "delete"]
+  # Trigger StatefulSets waiting for a held PVC (migrate, rename, swap)
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    verbs: ["patch"]
+  # Recreate PVs, set their reclaim policy and claimRef; list PVs (clean)
   - apiGroups: [""]
     resources: ["persistentvolumes"]
-    verbs: ["get", "list", "watch", "create", "patch", "delete"]
+    verbs: ["get", "list", "create", "patch", "delete"]
+  # Recreate PVCs; add and remove the rebind finalizer (update)
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
-    verbs: ["get", "list", "watch", "create", "patch", "delete"]
-  # Node cordoning/uncordoning
+    verbs: ["get", "create", "update", "delete"]
+  # Resolve Proxmox VMs of nodes (migrate, clean)
   - apiGroups: [""]
     resources: ["nodes"]
-    verbs: ["get", "list", "watch", "patch"]
+    verbs: ["get"]
 ```
+
+The tool also creates `selfsubjectaccessreviews` to check these permissions, which the default `system:basic-user` ClusterRole grants to all authenticated users.
 
 ## Usage
 
@@ -126,17 +130,22 @@ you can force the process by adding the `--force` flag
 ```shell
 pvecsictl migrate --config=hack/cloud-config.yaml -n default storage-test-0 hvm-2 --force
 
-INFO persistentvolumeclaims is using by pods: test-0 on node kube-store-11, trying to force migration
-INFO cordoning nodes: kube-11,kube-12,kube-21,kube-22,kube-store-11,kube-store-21
-INFO terminated pods: test-0
+INFO locking persistentvolumeclaims storage-test-0
+INFO persistentvolumeclaims is using by pod test-0 on node kube-store-11, terminating it
 INFO waiting pods: test-0
 ...
 INFO waiting pods: test-0
+INFO waiting for persistentvolumeclaims storage-test-0 to be released
+INFO waiting for disk vm-9999-pvc-0d79713b-6d0b-41e5-b387-42af370d083f to detach from kubernetes node kube-store-11 (Proxmox VMID 1011)
 INFO moving disk vm-9999-pvc-0d79713b-6d0b-41e5-b387-42af370d083f to proxmox node hvm-2
 INFO replacing persistentvolume topology
-INFO uncordoning nodes: kube-11,kube-12,kube-21,kube-22,kube-store-11,kube-store-21
 INFO persistentvolumeclaims storage-test-0 has been migrated to proxmox node hvm-2
+INFO triggering statefulset test (attempt 1/5)
 ```
+
+After the migration, or after the PVC is restored on a failed one, the StatefulSets of the pods that used the PVC are annotated with
+`csi.proxmox.sinextra.dev/rebound-at`, so the StatefulSet controller retries them right away.
+The annotation is updated up to 5 times, 5 seconds apart, until each StatefulSet has recreated its pod.
 
 To check that the zone has changed run
 ```shell
@@ -171,7 +180,36 @@ test-0   1/1     Running            0          85s     10.32.11.96    kube-21   
 
 Here we've migrated the StatefulSet Pod with PVC to another node.
 Force mode helps to migrate StatefulSet deployment to another node without scaling down all replicas.
-It cordoned all nodes which have csi-proxmox plugin. Migrated the disk to another node and un-cordoned all nodes.
+
+How the migration works:
+
+* The PersistentVolume is switched to the `Retain` reclaim policy, so the disk is never deleted.
+  The original policy is recorded in the `csi.proxmox.sinextra.dev/reclaim-policy` annotation and restored on the recreated PersistentVolume.
+* The PersistentVolumeClaim is held: it is deleted while being kept by the `csi.proxmox.sinextra.dev/rebind` finalizer, so it stays `Terminating` for the whole migration.
+  Kubernetes does not schedule pods whose PersistentVolumeClaim is being deleted, so a recreated pod stays `Pending`, while all other workloads keep scheduling normally.
+* With `--force`, the pods using the PersistentVolumeClaim are deleted.
+* The disk is moved only after Kubernetes has released the PersistentVolumeClaim (the `kubernetes.io/pvc-protection` finalizer is gone),
+  at which point no pod can start with it anymore, and the disk is detached from every node it was used on.
+* The PersistentVolumeClaim and PersistentVolume are recreated with the new node affinity, and the `Pending` pod starts on a node in the new zone.
+
+If a pod starts using the PersistentVolumeClaim while it is being held without `--force`, the migration stops and leaves it held; re-run the command with `--force` to continue.
+A re-run picks up a PersistentVolumeClaim that is still held, including one held by the `csi.proxmox.sinextra.dev/migrate` finalizer of older versions.
+A PersistentVolumeClaim whose expansion is still in progress is refused: retry once the expansion is done.
+
+If the migration fails before the disk move starts, `pvecsictl` recreates the PersistentVolumeClaim on the original node.
+This is skipped while a pod still uses the PersistentVolumeClaim, for example if a pod could not be deleted, and the PersistentVolumeClaim is left held instead; re-run the migration to resume it.
+If restoring it fails twice for another reason before the hold is released, the PersistentVolumeClaim is also left held, and re-running the migration resumes it.
+If it fails after the PersistentVolumeClaim was released, `pvecsictl` prints its manifest and the command that reserves the retained PersistentVolume for it.
+
+If the disk move fails, the PersistentVolumeClaim is left `Terminating` with the finalizer and the PersistentVolume is retained.
+The disk may then be on either node: check where it is before running the migration again or recovering it manually.
+
+If recreating the PersistentVolumeClaim and PersistentVolume fails after the disk was moved, `pvecsictl` tries once more.
+If that fails too, it prints their manifests for the new node and the steps to apply them: remove what is left of the old objects,
+create the PersistentVolumeClaim, then the PersistentVolume reserved for that claim's uid.
+Do not run the migration again in that case: the disk has already been moved.
+
+In every case, a PersistentVolume stays `Retain` until its new PersistentVolumeClaim is in place, and the recovery steps stop if another PersistentVolumeClaim has taken the name.
 
 ### Rename
 
@@ -194,7 +232,7 @@ pvecsictl rename -n default storage-test-0 storage-test-2
 If you're met with
 
 ```shell
-ERROR Error: persistentvolumeclaims is using by pods: test-0 on node kube-21, cannot move volume
+ERROR Error: persistentvolumeclaims is using by pods: test-0 on node kube-21, cannot rename it
 ```
 
 You can force the process by adding the `--force` flag
@@ -202,15 +240,26 @@ You can force the process by adding the `--force` flag
 ```shell
 pvecsictl rename -n default storage-test-0 storage-test-2 --force
 
-INFO persistentvolumeclaims is using by pods: test-0 on node kube-21, trying to force migration
-INFO cordoning nodes: kube-11,kube-12,kube-21,kube-22,kube-store-11,kube-store-21
-INFO terminated pods: test-0
+INFO holding persistentvolumeclaims storage-test-0
+INFO persistentvolumeclaims is using by pods: test-0 on node kube-21, trying to force rename
+INFO persistentvolumeclaims is using by pod test-0 on node kube-21, terminating it
 INFO waiting pods: test-0
 ...
-INFO waiting pods: test-0
-INFO uncordoning nodes: kube-11,kube-12,kube-21,kube-22,kube-store-11,kube-store-21
+INFO waiting for persistentvolumeclaims storage-test-0 to be released
 INFO persistentvolumeclaims storage-test-0 has been renamed
 ```
+
+Rename and swap never cordon nodes. Like a migration, they hold the PersistentVolumeClaims:
+each one is deleted while the `csi.proxmox.sinextra.dev/rebind` finalizer keeps it `Terminating`, so no new pod can start with it,
+and all other workloads keep scheduling normally. With `--force`, the pods using the PersistentVolumeClaims are deleted,
+and the PersistentVolumeClaims are recreated once Kubernetes has released them (the `kubernetes.io/pvc-protection` finalizer is gone).
+If a pod starts using a held PersistentVolumeClaim without `--force`, the command stops; a PersistentVolumeClaim that pod still uses is left held, re-run the command with `--force` to continue.
+`--timeout` (default 600 seconds) bounds the whole command.
+
+After a swap, or after the PersistentVolumeClaims are put back on a failed rename or swap, the StatefulSets of the deleted pods
+are annotated with `csi.proxmox.sinextra.dev/rebound-at`, as after a migration.
+Each StatefulSet is annotated until it has a pod using each of its PersistentVolumeClaims again,
+and not at all while one of them is still held. After a rename they are not annotated: their pods use the old name.
 
 Check the result:
 
@@ -265,14 +314,15 @@ Swap PVCs:
 ```shell
 pvecsictl swap -n default storage-test-0 storage-test-1 -f
 
-INFO persistentvolumeclaims is using by pods: test-0 on node builder-03a, trying to force swap
-INFO persistentvolumeclaims is using by pods: test-1 on node builder-04b, trying to force swap
-INFO cordoned nodes: builder-03a,builder-03b,builder-04a,builder-04b
-INFO terminated pods: test-0,test-1
-INFO waiting pods: test-0
-INFO waiting pods: test-0
+INFO holding persistentvolumeclaims storage-test-0,storage-test-1
+INFO persistentvolumeclaims storage-test-0 is using by pods: test-0 on node builder-03a, trying to force swap
+INFO persistentvolumeclaims storage-test-1 is using by pods: test-1 on node builder-04b, trying to force swap
+INFO persistentvolumeclaims is using by pod test-0 on node builder-03a, terminating it
+INFO persistentvolumeclaims is using by pod test-1 on node builder-04b, terminating it
+INFO waiting pods: test-0 test-1
+INFO waiting for persistentvolumeclaims storage-test-0,storage-test-1 to be released
 INFO persistentvolumeclaims storage-test-0,storage-test-1 has been swapped
-INFO uncordoning nodes: builder-03a,builder-03b,builder-04a,builder-04b
+INFO triggering statefulset test (attempt 1/5)
 ```
 
 Check the result:

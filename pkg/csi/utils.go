@@ -61,6 +61,10 @@ const (
 // gone" from a real API error, the same way they could against the legacy client.
 var errVirtualMachineNotFound = errors.New("virtual machine not found")
 
+// errStorageNotFound indicates that a storage is missing from the storage list,
+// either absent or not visible to the credentials.
+var errStorageNotFound = errors.New("not found or not visible")
+
 // findVMNode resolves the Proxmox node a guest currently runs on from its VMID.
 func findVMNode(ctx context.Context, cl *proxmoxrest.Client, vmid int) (string, error) {
 	resources, err := cl.Cluster().Resources().List(ctx, pxcluster.ListFilter{
@@ -396,21 +400,32 @@ func driveOptions(drive qemu.Drive, options map[string]string) qemu.Drive {
 }
 
 func prepareReplication(ctx context.Context, cl *proxmoxrest.Client, node string, name string, vmID int) (int, error) {
-	resources, err := cl.Cluster().Resources().List(ctx, pxcluster.ListFilter{
-		Type: pxcluster.ResourceTypeVM,
-		Match: func(rs *pxcluster.Resource) (bool, error) {
-			return rs.Name == name, nil
-		},
-	})
+	resources, err := cl.Cluster().Resources().List(ctx, pxcluster.ListFilter{Type: pxcluster.ResourceTypeVM})
 	if err != nil {
 		return 0, err
 	}
 
-	if len(resources) > 0 {
-		return resources[0].VMID, nil
+	used := make(map[int]struct{}, len(resources))
+
+	for _, rs := range resources {
+		if rs.Name == name {
+			return rs.VMID, nil
+		}
+
+		used[rs.VMID] = struct{}{}
 	}
 
-	id, err := cl.Cluster().NextID(ctx, vmID+1)
+	// Proxmox's nextid only checks that the given id is free, it does not search upwards.
+	id := vmID + 1
+	for {
+		if _, ok := used[id]; !ok {
+			break
+		}
+
+		id++
+	}
+
+	id, err = cl.Cluster().NextID(ctx, id)
 	if err != nil {
 		return 0, err
 	}
@@ -420,7 +435,7 @@ func prepareReplication(ctx context.Context, cl *proxmoxrest.Client, node string
 
 	mc := metrics.NewMetricContext("createVm")
 
-	upid, err := cl.Nodes(node).Qemu().Create(ctx, &qemu.CreateOptions{
+	task, err := cl.Nodes(node).Qemu().Create(ctx, &qemu.CreateOptions{
 		Config: *cfg,
 		VMID:   id,
 	})
@@ -428,10 +443,8 @@ func prepareReplication(ctx context.Context, cl *proxmoxrest.Client, node string
 		return 0, err
 	}
 
-	if upid.UPID() != "" {
-		if err := cl.Nodes(node).Tasks().Wait(ctx, upid.UPID(), &tasks.WaitOptions{Timeout: 5 * time.Minute}); err != nil {
-			return 0, err
-		}
+	if err := task.Wait(ctx, &tasks.WaitOptions{Timeout: 5 * time.Minute}); err != nil {
+		return 0, err
 	}
 
 	return id, nil
@@ -499,7 +512,7 @@ func migrateReplication(ctx context.Context, cl *proxmoxrest.Client, target int,
 		return nil
 	}
 
-	upid, err := cl.Nodes(sourceNode).Qemu().Migrate(ctx, volid, &qemu.MigrateOptions{
+	task, err := cl.Nodes(sourceNode).Qemu().Migrate(ctx, volid, &qemu.MigrateOptions{
 		Target: targetNode,
 		Online: false,
 	})
@@ -507,10 +520,8 @@ func migrateReplication(ctx context.Context, cl *proxmoxrest.Client, target int,
 		return fmt.Errorf("failed to migrate vm config: %v", err)
 	}
 
-	if upid.UPID() != "" {
-		if err := cl.Nodes(sourceNode).Tasks().Wait(ctx, upid.UPID(), &tasks.WaitOptions{Timeout: 5 * time.Minute}); err != nil {
-			return fmt.Errorf("unable to migrate virtual machine: %w", err)
-		}
+	if err := task.Wait(ctx, &tasks.WaitOptions{Timeout: 5 * time.Minute}); err != nil {
+		return fmt.Errorf("unable to migrate virtual machine: %w", err)
 	}
 
 	return nil
@@ -524,27 +535,23 @@ func deleteVM(ctx context.Context, cl *proxmoxrest.Client, node string, vmid int
 	}
 
 	if status.Status == qemu.VMStatusRunning {
-		upid, err := cl.Nodes(node).Qemu().Stop(ctx, vmid, nil)
+		task, err := cl.Nodes(node).Qemu().Stop(ctx, vmid, nil)
 		if err != nil {
 			return fmt.Errorf("failed to stop vm %d: %v", vmid, err)
 		}
 
-		if upid.UPID() != "" {
-			if err := cl.Nodes(node).Tasks().Wait(ctx, upid.UPID(), &tasks.WaitOptions{Timeout: time.Minute}); err != nil {
-				return fmt.Errorf("unable to stop vm %d: %w", vmid, err)
-			}
+		if err := task.Wait(ctx, &tasks.WaitOptions{Timeout: time.Minute}); err != nil {
+			return fmt.Errorf("unable to stop vm %d: %w", vmid, err)
 		}
 	}
 
-	upid, err := cl.Nodes(node).Qemu().Delete(ctx, vmid, nil)
+	task, err := cl.Nodes(node).Qemu().Delete(ctx, vmid, nil)
 	if err != nil {
 		return fmt.Errorf("cannot delete vm with id %d: %w", vmid, err)
 	}
 
-	if upid.UPID() != "" {
-		if err := cl.Nodes(node).Tasks().Wait(ctx, upid.UPID(), &tasks.WaitOptions{Timeout: time.Minute}); err != nil {
-			return fmt.Errorf("unable to delete vm %d: %w", vmid, err)
-		}
+	if err := task.Wait(ctx, &tasks.WaitOptions{Timeout: time.Minute}); err != nil {
+		return fmt.Errorf("unable to delete vm %d: %w", vmid, err)
 	}
 
 	return nil
@@ -661,7 +668,7 @@ func attachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 			drive := cfgs.Current.SCSI[lun]
 			drive.WWN = "0x" + wwm
 
-			upid, err := cl.Nodes(node).Qemu().AttachDrive(ctx, id, &qemu.AttachDriveOptions{
+			task, err := cl.Nodes(node).Qemu().AttachDrive(ctx, id, &qemu.AttachDriveOptions{
 				Drive:   deviceNamePrefix + strconv.Itoa(lun),
 				Options: drive,
 			})
@@ -669,10 +676,8 @@ func attachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 				return nil, fmt.Errorf("unable to set disk wwn: %v, drive=%+v", err, drive)
 			}
 
-			if upid.UPID() != "" {
-				if err := cl.Nodes(node).Tasks().Wait(ctx, upid.UPID(), &tasks.WaitOptions{Timeout: 5 * time.Minute}); err != nil {
-					return nil, fmt.Errorf("unable to update virtual machine disk: %w", err)
-				}
+			if err := task.Wait(ctx, &tasks.WaitOptions{Timeout: 5 * time.Minute}); err != nil {
+				return nil, fmt.Errorf("unable to update virtual machine disk: %w", err)
 			}
 		}
 	} else {
@@ -687,7 +692,7 @@ func attachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 			drive.File = vol.Storage() + ":" + vol.Disk()
 			drive.WWN = "0x" + wwm
 
-			upid, err := cl.Nodes(node).Qemu().AttachDrive(ctx, id, &qemu.AttachDriveOptions{
+			task, err := cl.Nodes(node).Qemu().AttachDrive(ctx, id, &qemu.AttachDriveOptions{
 				Drive:   deviceNamePrefix + strconv.Itoa(lun),
 				Options: drive,
 			})
@@ -695,10 +700,8 @@ func attachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 				return nil, fmt.Errorf("unable to attach disk: %v, drive=%+v", err, drive)
 			}
 
-			if upid.UPID() != "" {
-				if err := cl.Nodes(node).Tasks().Wait(ctx, upid.UPID(), &tasks.WaitOptions{Timeout: 5 * time.Minute}); err != nil {
-					return nil, fmt.Errorf("unable to attach virtual machine disk: %w", err)
-				}
+			if err := task.Wait(ctx, &tasks.WaitOptions{Timeout: 5 * time.Minute}); err != nil {
+				return nil, fmt.Errorf("unable to attach virtual machine disk: %w", err)
 			}
 
 			if err := waitAttachVolume(ctx, cl, id, vol); err != nil {
@@ -773,7 +776,7 @@ func updateVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 
 	drive := driveOptions(cfg.SCSI[lun], options)
 
-	upid, err := cl.Nodes(node).Qemu().AttachDrive(ctx, id, &qemu.AttachDriveOptions{
+	task, err := cl.Nodes(node).Qemu().AttachDrive(ctx, id, &qemu.AttachDriveOptions{
 		Drive:   deviceNamePrefix + strconv.Itoa(lun),
 		Options: drive,
 	})
@@ -781,10 +784,8 @@ func updateVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *volu
 		return fmt.Errorf("unable to update disk: %v, drive=%+v", err, drive)
 	}
 
-	if upid.UPID() != "" {
-		if err := cl.Nodes(node).Tasks().Wait(ctx, upid.UPID(), &tasks.WaitOptions{Timeout: 5 * time.Minute}); err != nil {
-			return fmt.Errorf("unable to update virtual machine disk: %w", err)
-		}
+	if err := task.Wait(ctx, &tasks.WaitOptions{Timeout: 5 * time.Minute}); err != nil {
+		return fmt.Errorf("unable to update virtual machine disk: %w", err)
 	}
 
 	return nil
@@ -807,16 +808,12 @@ func copyVolume(ctx context.Context, cl *proxmoxrest.Client, srcVol *volume.Volu
 		opts.TargetNode = destVol.Node()
 	}
 
-	upid, err := cl.Nodes(srcVol.Node()).Storage().Content(srcVol.Storage()).Copy(ctx, srcVol.Disk(), opts)
+	task, err := cl.Nodes(srcVol.Node()).Storage().Content(srcVol.Storage()).Copy(ctx, srcVol.Disk(), opts)
 	if err != nil {
 		return fmt.Errorf("failed to copy pvc: %v, opts=%+v", err, opts)
 	}
 
-	if upid.UPID() == "" {
-		return nil
-	}
-
-	if err := cl.Nodes(srcVol.Node()).Tasks().Wait(ctx, upid.UPID(), &tasks.WaitOptions{PollInterval: 15 * time.Second, Timeout: 4 * time.Minute}); err != nil {
+	if err := task.Wait(ctx, &tasks.WaitOptions{PollInterval: 15 * time.Second, Timeout: 4 * time.Minute}); err != nil {
 		if failed, ok := errors.AsType[*tasks.FailedError](err); ok {
 			return fmt.Errorf("failed to copy disk, exit status: %s", failed.ExitStatus)
 		}
@@ -891,16 +888,12 @@ func waitDetachVolume(ctx context.Context, cl *proxmoxrest.Client, id int, vol *
 
 // resizeVMDisk grows a guest's disk, waiting for the resize task to complete.
 func resizeVMDisk(ctx context.Context, cl *proxmoxrest.Client, node string, vmid int, disk, size string) error {
-	upid, err := cl.Nodes(node).Qemu().Resize(ctx, vmid, &qemu.ResizeOptions{Disk: disk, Size: size})
+	task, err := cl.Nodes(node).Qemu().Resize(ctx, vmid, &qemu.ResizeOptions{Disk: disk, Size: size})
 	if err != nil {
 		return fmt.Errorf("unable to resize virtual machine disk: %w", err)
 	}
 
-	if upid.UPID() == "" {
-		return nil
-	}
-
-	if err := cl.Nodes(node).Tasks().Wait(ctx, upid.UPID(), &tasks.WaitOptions{Timeout: 5 * time.Minute}); err != nil {
+	if err := task.Wait(ctx, &tasks.WaitOptions{Timeout: 5 * time.Minute}); err != nil {
 		return fmt.Errorf("unable to resize virtual machine disk: %w", err)
 	}
 

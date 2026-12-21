@@ -164,8 +164,8 @@ func TestNodeStageVolumeRejectsUnexpectedMountedDevice(t *testing.T) {
 	expectedDevice := filepath.Join(tempDir, "expected-device")
 	mountedDevice := filepath.Join(tempDir, "mounted-device")
 
-	assert.NoError(t, os.WriteFile(expectedDevice, nil, 0o600))
-	assert.NoError(t, os.WriteFile(mountedDevice, nil, 0o600))
+	assert.NoError(t, os.WriteFile(expectedDevice, make([]byte, 4096), 0o600))
+	assert.NoError(t, os.WriteFile(mountedDevice, make([]byte, 4096), 0o600))
 
 	mounter := &mountedSourceMount{
 		MountMock: &mountprovider.MountMock{},
