@@ -12,7 +12,7 @@ when:
         - Makefile
         - .woodpecker/ci.yaml
         - .woodpecker/release.yaml
-        - .ci/test-release-policy.sh
+        - .forgejo/workflows/release-tag.yaml
 
 steps:
   # Controller and node images share only the Dockerfile builder stage, so

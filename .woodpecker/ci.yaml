@@ -10,6 +10,10 @@ when:
 # the Garage archive was 1.8 GB and its restore + rebuild cost ~3 min of a
 # ~5.5 min run. Tests and builds wait for the read-only module consistency gate.
 steps:
+  - name: release-policy
+    image: git.m0sh1.cc/isityael/ci-release-tools:v1.0.2234
+    entrypoint: ["imagectl", "check-fork", "isityael/proxmox-csi-plugin"]
+
   - name: go-mod-check
     image: dhi.io/golang:1.27.5-debian13-dev
     depends_on: []
@@ -17,7 +21,7 @@ steps:
       - go mod tidy -diff
 
   - name: chart-version-guard
-    image: git.m0sh1.cc/isityael/chart-version-guard:v0.1.0-ym.17
+    image: git.m0sh1.cc/isityael/chart-version-guard:v0.1.0-ym.32
     depends_on: []
     commands:
       - chart-version-guard check --ci woodpecker --repo .
