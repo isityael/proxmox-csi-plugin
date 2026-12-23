@@ -18,4 +18,5 @@ jobs:
       - name: Create immutable release tag
         env:
           FORGEJO_TOKEN: ${{ github.token }}
-        run: infra release tag-next --after ci "$(sed -n 's/^appVersion: *//p' charts/proxmox-csi-plugin/Chart.yaml)-yael."
+        run: >-
+          infra release tag-next --after ci "$(sed -n 's/^appVersion: *//p' charts/proxmox-csi-plugin/Chart.yaml)-yael."
