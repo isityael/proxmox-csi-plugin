@@ -7,7 +7,7 @@ jobs:
   release:
     if: github.ref == 'refs/heads/main' && github.repository == 'isityael/proxmox-csi-plugin'
     runs-on: ubuntu-latest
-    container: git.m0sh1.cc/isityael/ci-release-tools:v1.0.2317
+    container: git.m0sh1.cc/isityael/ci-release-tools:v1.0.2332
     timeout-minutes: 70
     steps:
       - name: Check out complete history

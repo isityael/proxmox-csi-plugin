@@ -17,7 +17,7 @@ steps:
       - go mod tidy -diff
 
   - name: chart-versions
-    image: git.m0sh1.cc/isityael/k8s-lint-tools:v1.0.2315
+    image: git.m0sh1.cc/isityael/k8s-lint-tools:v1.0.2326
     depends_on: []
     commands:
       - infra chart check --ci
